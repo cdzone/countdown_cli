@@ -340,13 +340,48 @@ impl CountdownStore {
         }
         let contents = doc.to_string();
         let new_data: CountDownData = toml::from_str(&contents)?;
-        std::fs::write(self.file_path.with_extension("toml.bak"), &original)?;
-        let tmp_path = self.unique_tmp_path();
-        std::fs::write(&tmp_path, contents)?;
-        std::fs::rename(&tmp_path, &self.file_path)?;
+        self.write_backup(&original)?;
+        self.write_atomic_preserving_permissions(&contents)?;
         *self.data.write().await = new_data;
         *self.last_mtime.write().await = std::fs::metadata(&self.file_path)?.modified().ok();
         Ok(())
+    }
+
+    /// 原子写回配置：临时文件用 `create_new` 新建（不跟随、不覆盖已存在的文件或
+    /// symlink），写入并落盘后把原文件权限同步过去，再 rename 覆盖原文件。
+    /// 临时文件名被占用时换下一个名字重试。
+    fn write_atomic_preserving_permissions(&self, contents: &str) -> std::io::Result<()> {
+        let permissions = std::fs::metadata(&self.file_path)
+            .ok()
+            .map(|m| m.permissions());
+        let tmp = loop {
+            let tmp = self.unique_tmp_path();
+            match write_new_file(&tmp, contents.as_bytes(), permissions.as_ref()) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                Ok(()) => break tmp,
+            }
+        };
+        std::fs::rename(&tmp, &self.file_path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+    }
+
+    /// 写补 id 前的备份 `<config>.bak`。已有的 `.bak`（含 symlink）先删掉再以
+    /// `create_new` 新建，不跟随 symlink；权限与原配置一致。
+    fn write_backup(&self, original: &str) -> std::io::Result<()> {
+        let permissions = std::fs::metadata(&self.file_path)
+            .ok()
+            .map(|m| m.permissions());
+        let bak = self.file_path.with_extension("toml.bak");
+        match std::fs::remove_file(&bak) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        write_new_file(&bak, original.as_bytes(), permissions.as_ref())
     }
 
     fn unique_tmp_path(&self) -> PathBuf {
@@ -392,9 +427,7 @@ impl CountdownStore {
             .as_array_of_tables_mut()
             .unwrap()
             .push(new_table);
-        let tmp = self.unique_tmp_path();
-        std::fs::write(&tmp, doc.to_string())?;
-        std::fs::rename(&tmp, &self.file_path)?;
+        self.write_atomic_preserving_permissions(&doc.to_string())?;
         let created = Countdown {
             id: Some(id),
             title,
@@ -466,10 +499,7 @@ impl CountdownStore {
         if !found {
             return Err(CountdownUpdateError::NotFound);
         }
-        let tmp = self.unique_tmp_path();
-        std::fs::write(&tmp, doc.to_string())
-            .map_err(|e| CountdownUpdateError::Other(crate::audit::audit_detail_for_error(&e)))?;
-        std::fs::rename(&tmp, &self.file_path)
+        self.write_atomic_preserving_permissions(&doc.to_string())
             .map_err(|e| CountdownUpdateError::Other(crate::audit::audit_detail_for_error(&e)))?;
         {
             let mut data = self.data.write().await;
@@ -528,9 +558,7 @@ impl CountdownStore {
         if !deleted {
             return Ok(false);
         }
-        let tmp = self.unique_tmp_path();
-        std::fs::write(&tmp, doc.to_string())?;
-        std::fs::rename(&tmp, &self.file_path)?;
+        self.write_atomic_preserving_permissions(&doc.to_string())?;
         {
             let mut data = self.data.write().await;
             data.countdown.retain(|c| c.id.as_deref() != Some(id));
@@ -552,6 +580,25 @@ impl CountdownStore {
         }
         Ok(())
     }
+}
+
+/// 以 `create_new` 新建 `path` 并写入 `contents`，随后同步 `permissions`（若有）。
+fn write_new_file(
+    path: &Path,
+    contents: &[u8],
+    permissions: Option<&std::fs::Permissions>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(contents)?;
+    file.sync_all()?;
+    if let Some(permissions) = permissions {
+        file.set_permissions(permissions.clone())?;
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -950,5 +997,73 @@ datetime = "2030-01-01 00:00:00"
             next_occurrence(datetime_str, Some(&RepeatMode::Weekday), now),
             Some(parse_dt("2025-01-20 18:00:00"))
         );
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    fn chmod(path: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_id_injection_keeps_config_and_backup_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.toml");
+        std::fs::write(
+            &path,
+            "[[countdown]]\ntitle = \"A\"\ndatetime = \"2030-01-01 00:00:00\"\n",
+        )
+        .unwrap();
+        chmod(&path, 0o600);
+        let _store = CountdownStore::new(&path, true).await.unwrap();
+        assert_eq!(mode_of(&path), 0o600);
+        assert_eq!(mode_of(&path.with_extension("toml.bak")), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn api_writes_keep_config_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.toml");
+        std::fs::write(
+            &path,
+            "[[countdown]]\nid = \"k1\"\ntitle = \"A\"\ndatetime = \"2030-01-01 00:00:00\"\n",
+        )
+        .unwrap();
+        chmod(&path, 0o600);
+        let store = CountdownStore::new(&path, true).await.unwrap();
+        assert_eq!(mode_of(&path), 0o600);
+
+        let created = store
+            .api_create("B".into(), "2030-01-02 00:00:00".into(), true, None)
+            .await
+            .unwrap();
+        assert_eq!(mode_of(&path), 0o600, "after api_create");
+
+        store
+            .api_update("k1", "A2".into(), "2030-01-03 00:00:00".into(), true, None)
+            .await
+            .unwrap();
+        assert_eq!(mode_of(&path), 0o600, "after api_update");
+
+        assert!(store
+            .api_delete(created.id.as_deref().unwrap())
+            .await
+            .unwrap());
+        assert_eq!(mode_of(&path), 0o600, "after api_delete");
+
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 }

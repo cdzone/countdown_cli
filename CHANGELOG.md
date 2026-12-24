@@ -2,6 +2,12 @@
 
 本文件记录对外契约与版本边界。契约快照（`tests/fixtures/mcp-*.json`、`http-error-bodies.json`）变更时须同步更新本文件并决定版本号。
 
+## 0.8.5
+
+- **配置写盘权限：** API 写回 `config.toml`（启动补 id、create/update/delete）改为临时文件 `create_new` 新建、同步原文件权限后 rename，不再因 umask 把 0600 放宽为 0644；临时文件不跟随、不覆盖已存在的文件或 symlink。启动补 id 写出的 `.bak` 同样保留原配置权限，已有 `.bak`（含 symlink）先删除再新建，不跟随 symlink。补 Unix 单测。
+- **依赖：** `cargo update` 更新 `Cargo.lock`（rmcp 3.6.0 → 3.17.0、serde_json 1.0.154 → 1.0.157、url 2.5.8 → 2.5.9 等），消除 cargo-deny 报告的 rmcp / serde_json / url 安全公告；`deny.toml` 忽略 `RUSTSEC-2026-0543`（chrono 标记为不再维护，非漏洞，暂无可升版本）。
+- **快照 version：** tools 夹具 `serverInfo.version` → 0.8.5。
+
 ## 0.8.4
 
 - **审计 detail 链脱敏：** `audit_detail_for_error` 对 `source()` **每一层**走 `detail_piece`（可 downcast TOML/`toml_edit`），不再只剥最外层；删掉「更深层非 `'static`」误注释。包一层 Wrap 包住 `toml::de::Error` 时，detail 仍无出错行原文、仍有 line/column。不改对外 HTTP/MCP 契约。
